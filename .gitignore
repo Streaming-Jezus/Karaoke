@@ -1,0 +1,8 @@
+build/
+dist/
+vlc_portable/
+.buildenv/
+__pycache__/
+*.spec
+Karaoke-*.zip
+Karaoke-*.tar.gz
