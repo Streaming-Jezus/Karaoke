@@ -1,0 +1,85 @@
+name: Compilar Karaoke
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar VLC
+        run: choco install vlc -y --no-progress
+      - name: Copiar VLC al programa
+        run: Copy-Item "C:\Program Files\VideoLAN\VLC" -Destination vlc_portable -Recurse
+      - name: Poner número de compilación
+        run: python set_version.py ${{ github.run_number }} ${{ github.repository }}
+      - name: Compilar
+        run: |
+          pip install python-vlc pyinstaller
+          python -m PyInstaller --noconfirm --onefile --windowed --name Karaoke --add-data "vlc_portable;vlc_portable" karaoke.py
+          Rename-Item dist\Karaoke.exe Karaoke-windows.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/Karaoke-windows.exe
+
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar VLC
+        run: brew install --cask vlc
+      - name: Poner número de compilación
+        run: python set_version.py ${{ github.run_number }} ${{ github.repository }}
+      - name: Compilar
+        run: |
+          bash build_mac.sh
+          ditto -c -k --keepParent dist/Karaoke.app Karaoke-mac.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: Karaoke-mac.zip
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Instalar VLC y Python
+        run: sudo apt-get update && sudo apt-get install -y vlc python3-tk python3-venv
+      - name: Poner número de compilación
+        run: python3 set_version.py ${{ github.run_number }} ${{ github.repository }}
+      - name: Compilar
+        run: bash build_linux.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: Karaoke-linux.tar.gz
+
+  publicar:
+    needs: [windows, mac, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publicar versión
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "build-${{ github.run_number }}" \
+            --title "Karaoke compilación ${{ github.run_number }}" \
+            --notes "Compilación automática." \
+            Karaoke-windows.exe Karaoke-mac.zip Karaoke-linux.tar.gz
