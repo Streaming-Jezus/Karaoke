@@ -10,13 +10,13 @@ del usuario), usa build_windows.bat junto con la carpeta vlc_portable.
 """
 import ctypes
 import glob
-import os
-import re
-import sys
 import json
+import os
 import queue
+import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import tkinter as tk
@@ -35,7 +35,7 @@ def _use_bundled_vlc():
     """Si la carpeta vlc_portable viene con el programa, usa esa copia de VLC."""
     vlc_dir = os.path.join(_app_dir(), "vlc_portable")
     if not os.path.isdir(vlc_dir):
-        return
+        return None
     if sys.platform.startswith("win"):
         if hasattr(os, "add_dll_directory"):
             os.add_dll_directory(vlc_dir)
@@ -70,7 +70,6 @@ except Exception as err:
 
 BG = "#111111"
 AUDIO_EXTS = (".mp3", ".wav", ".ogg", ".flac", ".m4a")
-
 VERSION = "0"  # la compilación automática pone aquí su número
 UPDATE_REPO = "TU_USUARIO/karaoke"  # la compilación automática lo rellena
 MEDIA_TYPES = [
@@ -131,7 +130,8 @@ def _vlc_diagnostics():
 
 
 def _create_vlc_instance():
-    options = ["--no-video-title-show", "--avcodec-hw=none"]  # decodificación por software: más estable
+    # decodificación por software: más estable en algunos equipos
+    options = ["--no-video-title-show", "--avcodec-hw=none"]
     if BUNDLED_PLUGINS:
         options.append(f"--plugin-path={BUNDLED_PLUGINS}")
     instance = vlc.Instance(*options)
@@ -143,9 +143,14 @@ def _create_vlc_instance():
 class Karaoke:
     def __init__(self, root):
         self.root = root
-        self.queue = []      # rutas de los archivos en cola
-        self.current = -1    # posición en la cola del archivo cargado
+        self.queue = []        # rutas de los archivos en cola
+        self.visible = []      # posiciones de la cola que se ven con el buscador
+        self.current = -1      # posición en la cola del archivo cargado
         self.lyrics = []
+        self.fullscreen = False
+        self.video_mode = False
+        self.current_is_audio = False
+        self.update_queue = queue.Queue()
 
         self.instance = _create_vlc_instance()
         self.player = self.instance.media_player_new()
@@ -158,17 +163,12 @@ class Karaoke:
         root.protocol("WM_DELETE_WINDOW", self.close)
 
         self._build_ui()
-        self.fullscreen = False
-        self.video_mode = False
-        self.current_is_audio = False
-        self.want_vlc_fullscreen = False  # pantalla completa de VLC pendiente de aplicar
         root.bind("<F11>", self.toggle_fullscreen)
         root.bind("<Escape>", self.exit_fullscreen)
         root.bind("<space>", self._space_key)
         root.bind("<n>", self._next_key)
         root.bind("<N>", self._next_key)
         self._tick()
-        self.update_queue = queue.Queue()
         if VERSION != "0" and "TU_USUARIO" not in UPDATE_REPO:
             threading.Thread(target=self._check_update, daemon=True).start()
             self.root.after(200, self._poll_update)
@@ -204,10 +204,9 @@ class Karaoke:
         side.pack(side="right", fill="y", padx=(0, 12), pady=(0, 6))
         tk.Label(side, text="Cola", bg=BG, fg="#ffffff",
                  font=("Helvetica", 14, "bold")).pack(anchor="w")
-        self.visible = []
+        tk.Label(side, text="Buscar canción", bg=BG, fg="#ffffff").pack(anchor="w")
         self.search_var = tk.StringVar()
         self.search_var.trace_add("write", lambda *_: self._refresh_queue())
-        tk.Label(side, text="Buscar canción", bg=BG, fg="#ffffff").pack(anchor="w")
         search = tk.Entry(side, textvariable=self.search_var, width=30, bg="#222222",
                           fg="#ffffff", insertbackground="#ffffff", relief="flat")
         search.pack(fill="x", pady=(0, 6))
@@ -222,7 +221,7 @@ class Karaoke:
         center = self.center = tk.Frame(self.root, bg=BG)
         center.pack(expand=True, fill="both", padx=20, pady=(0, 6))
 
-        # La letra va debajo del vídeo
+        # La letra de los audios va en esta franja; en los vídeos va sobre la imagen
         lyrics = self.lyrics_frame = tk.Frame(center, bg=BG)
         lyrics.pack(side="bottom", fill="x", pady=(8, 0))
         self.prev_var, self.cur_var, self.next_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
@@ -233,8 +232,9 @@ class Karaoke:
         tk.Label(lyrics, textvariable=self.next_var, bg=BG, fg="#666666",
                  font=("Helvetica", 18), wraplength=780).pack(pady=2)
 
-        # Zona donde VLC dibuja el vídeo
+        # Zona donde VLC dibuja el vídeo, dentro de esta misma ventana
         self.video = tk.Frame(center, bg="black")
+        self.video.pack(side="top", fill="both", expand=True)
         self.video.bind("<Configure>", self._fit_video)
 
     # ---------- cola ----------
@@ -300,7 +300,6 @@ class Karaoke:
         if os.path.exists(lrc):
             self.load_lyrics(lrc)
         self.current_is_audio = path.lower().endswith(AUDIO_EXTS)
-        self.want_vlc_fullscreen = self.video_mode and not self.current_is_audio
         self.player.set_media(self._make_media(path))
         self._update_lyrics_strip()
         self._refresh_queue()
@@ -331,77 +330,6 @@ class Karaoke:
         if not self.lyrics:
             messagebox.showwarning("Letra", "No encontré líneas con tiempo, como [00:12.00].")
 
-    # ---------- reproducción ----------
-    def _attach_video(self):
-        """Indica a VLC en qué ventana dibujar el vídeo."""
-        handle = self.video.winfo_id()
-        if sys.platform.startswith("win"):
-            self.player.set_hwnd(handle)
-        elif sys.platform == "darwin":
-            self.player.set_nsobject(handle)
-        else:
-            self.player.set_xwindow(handle)
-
-    def _play(self):
-        self.player.play()
-
-    def toggle_play(self):
-        if self.current == -1:
-            if self.queue:
-                self._load(0, autoplay=True)
-            return
-        state = self.player.get_state()
-        if state == vlc.State.Paused:
-            self.player.set_pause(0)
-        elif state in PLAYING_STATES:
-            self.player.set_pause(1)
-        else:
-            self._play()
-
-    def stop(self):
-        self.player.stop()
-
-    # ---------- bucle de actualización ----------
-    def _tick(self):
-        # VLC puede rechazar la pantalla completa si su ventana aún no existe: se reintenta
-        if self.want_vlc_fullscreen and not self.current_is_audio \
-                and self.player.get_state() in PLAYING_STATES:
-            self.player.set_fullscreen(True)
-            if self.player.get_fullscreen():
-                self.want_vlc_fullscreen = False
-        state = self.player.get_state()
-        if state == vlc.State.Error:
-            # error de reproducción: se detiene sin avanzar, para no abrir ventanas en cadena
-            self.stop()
-        elif state == vlc.State.Ended:
-            # terminó: pasa al siguiente de la cola
-            if self.current + 1 < len(self.queue):
-                self._load(self.current + 1, autoplay=True)
-            else:
-                self.stop()
-        t = max(self.player.get_time(), 0) / 1000
-        self.time_var.set(fmt_time(t))
-        self.play_btn.config(text="Pausa" if self.player.get_state() in PLAYING_STATES else "Reproducir")
-        self._show_lyrics(t)
-        self.root.after(100, self._tick)
-
-    def _show_lyrics(self, t):
-        if not self.lyrics:
-            self.prev_var.set("")
-            self.cur_var.set("Sin letra: pulsa «Cargar letra (.lrc)»"
-                             if self.current != -1 and not self.video_mode else "")
-            self.next_var.set("")
-            return
-        i = -1  # índice de la línea actual
-        for idx, (when, _) in enumerate(self.lyrics):
-            if when <= t:
-                i = idx
-            else:
-                break
-        self.prev_var.set(self.lyrics[i - 1][1] if i >= 1 else "")
-        self.cur_var.set(self.lyrics[i][1] if i >= 0 else "♪")
-        self.next_var.set(self.lyrics[i + 1][1] if i + 1 < len(self.lyrics) else "")
-
     def _make_media(self, path):
         """Crea el medio de VLC; en vídeos añade la letra como subtítulos sobre la imagen."""
         media = self.instance.media_new(path)
@@ -428,21 +356,37 @@ class Karaoke:
     def _update_lyrics_strip(self):
         """La franja de letra solo se usa con audio; con vídeo la letra va sobre la imagen."""
         if self.current_is_audio or self.current == -1:
-            self.lyrics_frame.pack(side="bottom", fill="x", pady=(8, 0))
+            self.lyrics_frame.pack(side="bottom", fill="x", pady=(8, 0), before=self.video)
         else:
             self.lyrics_frame.pack_forget()
 
-    def toggle_fullscreen(self, _event=None):
-        if self.video_mode:
-            self.set_video_mode(False)
-        else:
-            self.set_fullscreen(not self.fullscreen)
+    def _show_lyrics(self, t):
+        if not self.lyrics:
+            self.prev_var.set("")
+            self.cur_var.set("Sin letra: pulsa «Cargar letra (.lrc)»"
+                             if self.current != -1 and not self.video_mode else "")
+            self.next_var.set("")
+            return
+        i = -1  # índice de la línea actual
+        for idx, (when, _) in enumerate(self.lyrics):
+            if when <= t:
+                i = idx
+            else:
+                break
+        self.prev_var.set(self.lyrics[i - 1][1] if i >= 1 else "")
+        self.cur_var.set(self.lyrics[i][1] if i >= 0 else "♪")
+        self.next_var.set(self.lyrics[i + 1][1] if i + 1 < len(self.lyrics) else "")
 
-    def exit_fullscreen(self, _event=None):
-        if self.video_mode:
-            self.set_video_mode(False)
+    # ---------- vídeo dentro de la ventana ----------
+    def _attach_video(self):
+        """Indica a VLC en qué zona de esta ventana debe dibujar el vídeo."""
+        handle = self.video.winfo_id()
+        if sys.platform.startswith("win"):
+            self.player.set_hwnd(handle)
+        elif sys.platform == "darwin":
+            self.player.set_nsobject(handle)
         else:
-            self.set_fullscreen(False)
+            self.player.set_xwindow(handle)
 
     def _resize_vlc_child(self, w, h):
         """En Windows, ajusta la ventana que VLC dibuja dentro del marco al tamaño actual del marco."""
@@ -465,14 +409,51 @@ class Karaoke:
         if self.video_mode:
             self.player.video_set_crop_geometry(f"{event.width}:{event.height}")
 
+    # ---------- reproducción ----------
+    def _play(self):
+        self._attach_video()
+        self.player.play()
+
+    def toggle_play(self):
+        if self.current == -1:
+            if self.queue:
+                self._load(0, autoplay=True)
+            return
+        state = self.player.get_state()
+        if state == vlc.State.Paused:
+            self.player.set_pause(0)
+        elif state in PLAYING_STATES:
+            self.player.set_pause(1)
+        else:
+            self._play()
+
+    def stop(self):
+        self.player.stop()
+
+    def _tick(self):
+        state = self.player.get_state()
+        if state == vlc.State.Error:
+            # error de reproducción: se detiene sin avanzar, para no abrir vídeos en cadena
+            self.stop()
+        elif state == vlc.State.Ended:
+            # terminó: pasa al siguiente de la cola
+            if self.current + 1 < len(self.queue):
+                self._load(self.current + 1, autoplay=True)
+            else:
+                self.stop()
+        t = max(self.player.get_time(), 0) / 1000
+        self.time_var.set(fmt_time(t))
+        self.play_btn.config(text="Pausa" if self.player.get_state() in PLAYING_STATES else "Reproducir")
+        self._show_lyrics(t)
+        self.root.after(100, self._tick)
+
+    # ---------- pantalla ----------
     def toggle_video_mode(self, _event=None):
         self.set_video_mode(not self.video_mode)
 
     def set_video_mode(self, on):
         """Modo vídeo: oculta los controles y deja el vídeo a pantalla completa."""
         self.video_mode = on
-        self.want_vlc_fullscreen = on
-        self.player.set_fullscreen(on)
         if on:
             self.top_bar.pack_forget()
             self.bottom_bar.pack_forget()
@@ -497,6 +478,18 @@ class Karaoke:
         if self.video_mode:
             self.next_item()
             return "break"
+
+    def toggle_fullscreen(self, _event=None):
+        if self.video_mode:
+            self.set_video_mode(False)
+        else:
+            self.set_fullscreen(not self.fullscreen)
+
+    def exit_fullscreen(self, _event=None):
+        if self.video_mode:
+            self.set_video_mode(False)
+        else:
+            self.set_fullscreen(False)
 
     def set_fullscreen(self, on):
         self.fullscreen = on
