@@ -131,7 +131,7 @@ def _vlc_diagnostics():
 
 
 def _create_vlc_instance():
-    options = ["--no-video-title-show"]
+    options = ["--no-video-title-show", "--avcodec-hw=none"]  # decodificación por software: más estable
     if BUNDLED_PLUGINS:
         options.append(f"--plugin-path={BUNDLED_PLUGINS}")
     instance = vlc.Instance(*options)
@@ -151,7 +151,7 @@ class Karaoke:
         self.player = self.instance.media_player_new()
         self.player.audio_set_volume(80)
 
-        root.title("Karaoke")
+        root.title(f"Karaoke (compilación {VERSION})")
         root.geometry("1040x660")
         root.minsize(760, 520)
         root.configure(bg=BG)
@@ -161,6 +161,7 @@ class Karaoke:
         self.fullscreen = False
         self.video_mode = False
         self.current_is_audio = False
+        self.want_vlc_fullscreen = False  # pantalla completa de VLC pendiente de aplicar
         root.bind("<F11>", self.toggle_fullscreen)
         root.bind("<Escape>", self.exit_fullscreen)
         root.bind("<space>", self._space_key)
@@ -234,7 +235,6 @@ class Karaoke:
 
         # Zona donde VLC dibuja el vídeo
         self.video = tk.Frame(center, bg="black")
-        self.video.pack(side="top", fill="both", expand=True)
         self.video.bind("<Configure>", self._fit_video)
 
     # ---------- cola ----------
@@ -300,6 +300,7 @@ class Karaoke:
         if os.path.exists(lrc):
             self.load_lyrics(lrc)
         self.current_is_audio = path.lower().endswith(AUDIO_EXTS)
+        self.want_vlc_fullscreen = self.video_mode and not self.current_is_audio
         self.player.set_media(self._make_media(path))
         self._update_lyrics_strip()
         self._refresh_queue()
@@ -342,7 +343,6 @@ class Karaoke:
             self.player.set_xwindow(handle)
 
     def _play(self):
-        self._attach_video()
         self.player.play()
 
     def toggle_play(self):
@@ -363,9 +363,18 @@ class Karaoke:
 
     # ---------- bucle de actualización ----------
     def _tick(self):
+        # VLC puede rechazar la pantalla completa si su ventana aún no existe: se reintenta
+        if self.want_vlc_fullscreen and not self.current_is_audio \
+                and self.player.get_state() in PLAYING_STATES:
+            self.player.set_fullscreen(True)
+            if self.player.get_fullscreen():
+                self.want_vlc_fullscreen = False
         state = self.player.get_state()
-        if state in (vlc.State.Ended, vlc.State.Error):
-            # terminó (o no se pudo abrir): pasa al siguiente de la cola
+        if state == vlc.State.Error:
+            # error de reproducción: se detiene sin avanzar, para no abrir ventanas en cadena
+            self.stop()
+        elif state == vlc.State.Ended:
+            # terminó: pasa al siguiente de la cola
             if self.current + 1 < len(self.queue):
                 self._load(self.current + 1, autoplay=True)
             else:
@@ -419,7 +428,7 @@ class Karaoke:
     def _update_lyrics_strip(self):
         """La franja de letra solo se usa con audio; con vídeo la letra va sobre la imagen."""
         if self.current_is_audio or self.current == -1:
-            self.lyrics_frame.pack(side="bottom", fill="x", pady=(8, 0), before=self.video)
+            self.lyrics_frame.pack(side="bottom", fill="x", pady=(8, 0))
         else:
             self.lyrics_frame.pack_forget()
 
@@ -435,9 +444,25 @@ class Karaoke:
         else:
             self.set_fullscreen(False)
 
+    def _resize_vlc_child(self, w, h):
+        """En Windows, ajusta la ventana que VLC dibuja dentro del marco al tamaño actual del marco."""
+        if not sys.platform.startswith("win"):
+            return
+        user32 = ctypes.windll.user32
+        user32.GetWindow.restype = ctypes.c_void_p
+        user32.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        user32.MoveWindow.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_int, ctypes.c_bool]
+        child = user32.GetWindow(self.video.winfo_id(), 5)  # 5 = GW_CHILD
+        if child:
+            user32.MoveWindow(child, 0, 0, w, h, True)
+
     def _fit_video(self, event=None):
-        """En modo vídeo recorta los bordes para que el vídeo llene el marco y no queden barras."""
-        if self.video_mode and event is not None and event.width > 0 and event.height > 0:
+        """Mantiene el vídeo del tamaño del marco; en modo vídeo además recorta los bordes."""
+        if event is None or event.width <= 0 or event.height <= 0:
+            return
+        self._resize_vlc_child(event.width, event.height)
+        if self.video_mode:
             self.player.video_set_crop_geometry(f"{event.width}:{event.height}")
 
     def toggle_video_mode(self, _event=None):
@@ -446,6 +471,8 @@ class Karaoke:
     def set_video_mode(self, on):
         """Modo vídeo: oculta los controles y deja el vídeo a pantalla completa."""
         self.video_mode = on
+        self.want_vlc_fullscreen = on
+        self.player.set_fullscreen(on)
         if on:
             self.top_bar.pack_forget()
             self.bottom_bar.pack_forget()
@@ -456,114 +483,4 @@ class Karaoke:
         else:
             self.center.pack_configure(padx=20, pady=(0, 6))
             self.top_bar.pack(side="top", fill="x", padx=12, pady=10, before=self.center)
-            self.bottom_bar.pack(side="bottom", fill="x", padx=12, pady=12, before=self.center)
-            self.side_panel.pack(side="right", fill="y", padx=(0, 12), pady=(0, 6), before=self.center)
-            self.player.video_set_crop_geometry(None)
-            self.set_fullscreen(False)
-
-    def _space_key(self, _event=None):
-        if self.video_mode:
-            self.toggle_play()
-            return "break"
-
-    def _next_key(self, _event=None):
-        if self.video_mode:
-            self.next_item()
-            return "break"
-
-    def set_fullscreen(self, on):
-        self.fullscreen = on
-        self.root.attributes("-fullscreen", on)
-
-    # ---------- actualizaciones ----------
-    def _check_update(self):
-        """Hilo en segundo plano: busca en GitHub una compilación más nueva."""
-        try:
-            url = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
-            req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json"})
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                data = json.load(resp)
-            latest = int(data["tag_name"].rsplit("-", 1)[-1])
-            if latest <= int(VERSION):
-                return
-            wanted = _update_asset_name()
-            for asset in data["assets"]:
-                if asset["name"] == wanted:
-                    self.update_queue.put({"tipo": "nueva", "latest": latest,
-                                           "url": asset["browser_download_url"],
-                                           "name": wanted})
-                    return
-        except Exception:
-            pass  # sin conexión o sin compilaciones nuevas: no molesta al usuario
-
-    def _poll_update(self):
-        """Revisa cada 200 ms los mensajes del hilo de actualización."""
-        try:
-            msg = self.update_queue.get_nowait()
-        except queue.Empty:
-            pass
-        else:
-            self._handle_update_msg(msg)
-        self.root.after(200, self._poll_update)
-
-    def _handle_update_msg(self, msg):
-        if msg["tipo"] == "nueva":
-            if messagebox.askyesno("Karaoke", f"Hay una versión nueva (compilación {msg['latest']}).\n"
-                                              "¿Quieres descargarla ahora?"):
-                threading.Thread(target=self._download_update, args=(msg,), daemon=True).start()
-        elif msg["tipo"] == "descargada":
-            self._install_update(msg["path"])
-        elif msg["tipo"] == "error":
-            messagebox.showerror("Karaoke", msg["texto"])
-
-    def _download_update(self, msg):
-        """Hilo en segundo plano: descarga la nueva compilación."""
-        try:
-            if sys.platform.startswith("win"):
-                folder = tempfile.gettempdir()
-            else:
-                folder = os.path.join(os.path.expanduser("~"), "Downloads")
-            os.makedirs(folder, exist_ok=True)
-            dest = os.path.join(folder, msg["name"])
-            with urllib.request.urlopen(msg["url"], timeout=60) as resp, open(dest, "wb") as f:
-                shutil.copyfileobj(resp, f)
-            self.update_queue.put({"tipo": "descargada", "path": dest})
-        except Exception as err:
-            self.update_queue.put({"tipo": "error",
-                                   "texto": f"No se pudo descargar la actualización:\n{err}"})
-
-    def _install_update(self, path):
-        if sys.platform.startswith("win") and getattr(sys, "frozen", False):
-            # Windows no deja reemplazar un .exe abierto: un script lo cambia al cerrar el programa
-            current = sys.executable
-            bat = os.path.join(tempfile.gettempdir(), "karaoke_update.bat")
-            with open(bat, "w", encoding="utf-8") as f:
-                f.write("@echo off\n"
-                        "ping -n 4 127.0.0.1 >nul\n"
-                        f'move /y "{path}" "{current}"\n'
-                        f'start "" "{current}"\n'
-                        'del "%~f0"\n')
-            subprocess.Popen(["cmd", "/c", bat], creationflags=subprocess.CREATE_NO_WINDOW)
-            self.close()
-        else:
-            messagebox.showinfo("Karaoke", f"La actualización se ha descargado en:\n{path}\n\n"
-                                "Ciérrala y sustituye el programa por esta versión.")
-            opener = "open" if sys.platform == "darwin" else "xdg-open"
-            subprocess.Popen([opener, os.path.dirname(path)])
-
-    def close(self):
-        self.player.stop()
-        self.player.release()
-        self.instance.release()
-        self.root.destroy()
-
-
-if __name__ == "__main__":
-    root = tk.Tk()
-    try:
-        Karaoke(root)
-    except RuntimeError as err:
-        messagebox.showerror("Karaoke", str(err))
-        root.destroy()
-        raise SystemExit(1)
-    root.mainloop()
+            self.bottom_bar.pack(side="bottom
